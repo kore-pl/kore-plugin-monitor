@@ -94,7 +94,8 @@ func requireRealCgroupSupport(t *testing.T) realCgroupSupport {
 	}
 
 	// 预检：用户管理器可达，且 scope 上两个内存属性真的落进 cgroup。
-	probeUnit := fmt.Sprintf("kore-mon-cgroup-probe-%d-%d", os.Getpid(), time.Now().UnixNano())
+	probeUnit := newFaultScopeUnit("cgroup-probe")
+	registerFaultScopeCleanup(t, probeUnit)
 	probe := `cgroup_path=$(sed -n 's/^0:://p' /proc/self/cgroup); cat "/sys/fs/cgroup$cgroup_path/memory.max"`
 	out, err := exec.Command(support.systemdRun, "--user", "--quiet", "--collect", "--scope",
 		"--unit="+probeUnit, "-p", "MemoryMax="+realCgroupMemoryMax, "-p", "MemorySwapMax=0",
@@ -122,7 +123,8 @@ func TestRealCgroupOOMKilledProcessGone(t *testing.T) {
 	dir := t.TempDir()
 	evidence := filepath.Join(dir, "evidence.txt")
 	wrapper := writeRealExecutable(t, filepath.Join(dir, "cgroup-wrapper.sh"), realCgroupWrapperBody)
-	unit := fmt.Sprintf("kore-mon-cgroup-%d-%d", os.Getpid(), time.Now().UnixNano())
+	unit := newFaultScopeUnit("cgroup-oom")
+	registerFaultScopeCleanup(t, unit)
 
 	cmd := exec.Command(support.systemdRun, "--user", "--quiet", "--collect", "--scope",
 		"--unit="+unit, "-p", "MemoryMax="+realCgroupMemoryMax, "-p", "MemorySwapMax=0",
