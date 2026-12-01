@@ -82,7 +82,14 @@ func dispatch(request *pluginapi.Request, cfg *config, logger *slog.Logger) (*pl
 func normalizeMethod(method, id string) (string, bool) {
 	name := strings.TrimPrefix(method, id+".")
 	switch name {
-	case "system", "sample", "processes", "disks", "temperature":
+	case "system", "sample", "processes", "disks", "temperature",
+		// 告警工作流（0.7.0）：通道 / 规则 / 事件 / 留存。
+		// 必须在这里登记，否则方法在 info.json 里声明了、却经内核 dispatch 一律 E_NOTFOUND
+		// ——「声明了但调不到」是最隐蔽的假完成（回归护栏见 workflow_dispatch_test.go）。
+		"notifyChannelList", "notifyChannelSet", "notifyTest",
+		"alertRuleList", "alertRuleSet", "alertRuleDelete",
+		"alertEventList", "alertAck",
+		"retentionGet", "retentionSet":
 		return "monitor." + name, true
 	default:
 		return "", false

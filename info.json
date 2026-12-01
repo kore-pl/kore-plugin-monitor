@@ -1,7 +1,7 @@
 {
   "id": "monitor",
   "name": "系统监控插件",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "protocol": "kore.plugin.v1",
   "lifecycle": "lazy",
   "depth_level": "production",
@@ -16,6 +16,16 @@
     "monitor.processes": "system:read",
     "monitor.disks": "system:read",
     "monitor.temperature": "system:read",
+    "monitor.notifyChannelList": "system:read",
+    "monitor.notifyChannelSet": "system:admin",
+    "monitor.notifyTest": "system:admin",
+    "monitor.alertRuleList": "system:read",
+    "monitor.alertRuleSet": "system:admin",
+    "monitor.alertRuleDelete": "system:admin",
+    "monitor.alertEventList": "system:read",
+    "monitor.alertAck": "system:admin",
+    "monitor.retentionGet": "system:read",
+    "monitor.retentionSet": "system:admin",
     "monitor.config.get": "system:read",
     "monitor.config.set": "system:admin"
   },
@@ -32,5 +42,24 @@
     "ops",
     "sec"
   ],
-  "size_bytes": 1465861
+  "size_bytes": 2860912,
+  "methods": [
+    "monitor.system",
+    "monitor.sample",
+    "monitor.processes",
+    "monitor.disks",
+    "monitor.temperature",
+    "monitor.notifyChannelList",
+    "monitor.notifyChannelSet",
+    "monitor.notifyTest",
+    "monitor.alertRuleList",
+    "monitor.alertRuleSet",
+    "monitor.alertRuleDelete",
+    "monitor.alertEventList",
+    "monitor.alertAck",
+    "monitor.retentionGet",
+    "monitor.retentionSet",
+    "monitor.config.get",
+    "monitor.config.set"
+  ]
 }

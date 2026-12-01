@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.7.0] - 2026-12-01
+
+### 新增
+
+- **告警工作流（feat → minor）**：补齐 shape-audit-1 判定的 P0 缺口——留存管理、通知闭环、告警工作流。新增 10 个业务方法（`info.json` 同步 17 条 `method_capabilities` 与 `methods` 清单）：
+  - 通知通道：`monitor.notifyChannelList` / `notifyChannelSet` / `notifyTest`，支持 Webhook / 邮件(SMTP) / 企业微信 / 钉钉 / 飞书。凭据只落 0600 文件，**对外结果只回 `masked_url`（scheme://host）与 `has_credential` 布尔**，日志与错误消息均不含密钥。测试消息失败给可读原因；邮件通道**不连真实 SMTP 服务器**，`notifyTest` 显式 skip 并说明处置。
+  - 告警规则：`monitor.alertRuleList` / `alertRuleSet` / `alertRuleDelete`，指标 cpu/mem/disk/load + 比较符（`>= > <= < ==`）+ 阈值 + 持续时长 + 静默期 + 启用；`monitor.alertEventList`（触发值/时间/状态/处置，环形保留最近 200 条）；`monitor.alertAck`（确认/静默）。
+  - 留存：`monitor.retentionGet` / `retentionSet`，采样间隔 + 保留天数 + 容量估算（点数/字节）与真实占用；超出 720 点环形上限时给「把间隔改成 N 秒才能真留 N 天」的可执行建议，不静默许诺。
+- **去抖设计（一次告警只落一条事件）**：规则状态机 `pending → firing → (恢复) pending`，`firing/acked` 期间即使每跳都命中也不重复触发；`duration_s` 内只累计计时不触发，`silence_s` 作为额外抑制窗口。状态随 `rules.json` 落盘，主壳重启后接续。评估发生在 `monitor.system` 采样点内，**插件内仍是零 ticker / 零常驻 goroutine**（G-19）。
+- **通知失败重试上限**：单次投递最多 3 次（HTTP 5xx / 429 / 网络错误可重试；4xx 与 IM 网关 `errcode≠0` 不重试），失败后落一条 `status=failed` 事件并附可读原因；重试次数与总时长受 `notifyTimeout` 约束。
+- **留存成为历史容量单一真源**：用户显式保存过 `retention.json` 后，环形缓冲的点数与间隔由它换算（`effectiveHistoryBudget`），避免「页面改了留存、曲线还是旧容量」的假生效。
+- **前端**（`kore/web/monitor.js`）：新增「告警规则」「告警事件」「通知通道」「留存设置」四块面板——规则表支持增删改 + 启用/停用，事件列表带「确认」按钮与状态筛选，通道面板含「发送测试」与凭据脱敏展示，留存面板显示容量估算/实际占用/截断建议。全部触摸目标 ≥44px，错误提示给「怎么办」，无轮询（沿用单次刷新）。
+
+### 测试
+
+- 新增 `internal/monitor/workflow_test.go`（14 个用例）：凭据脱敏与 0600 落盘、httptest 重试成功（500×2 → 200，attempts=3）、3 次失败后停并落 failed 事件、邮件显式 skip、去抖（不重复触发 / 恢复后可再触发）、确认与状态筛选、规则触发真投递、留存估算与截断建议、G-33 A1 零参数写、规则参数校验。
+- `method_capabilities_test.go` 期望表新增 `workflowMethods` 10 条（含能力值与「不得 E_NOTFOUND」接线断言），并断言 `info.json.methods` 与「采集 + 工作流 + 配置契约」三组一一对齐。
+
+### 兼容性
+
+- 既有 5 个采集方法与 `config.get/set` 的行为、默认值、错误码均未改变；`monitor.system` 结果新增 `workflow` 字段（零值即空数组，不影响旧消费者）。
+- 告警工作流不依赖 `/proc`，在任意平台可用（先于平台判定分发）；采集方法仍在非 Linux/macOS/Windows 平台显式 `E_UNSUPPORTED`。
+
 ## [0.6.0] - 2026-11-27
 
 ### 新增

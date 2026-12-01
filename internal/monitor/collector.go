@@ -58,6 +58,8 @@ func (c *Collector) System(ctx Context, params SystemParams) (SystemResult, erro
 	params.withDefaults()
 	result := SystemResult{
 		Schema: "monitor.system.v1", Source: "proc", Warnings: []string{}, Alerts: []Alert{},
+		// workflow 的零值必须是空数组而不是 null：前端直接 .length 判定。
+		Workflow: emptyWorkflow(),
 	}
 	interval, err := c.window(ctx)
 	if err != nil {
@@ -77,6 +79,17 @@ func (c *Collector) System(ctx Context, params SystemParams) (SystemResult, erro
 		TSUnixMS: sampledAt.UnixMilli(), CPUPercent: result.CPU.UsagePercent,
 		MemoryPercent: result.Memory.UsedPercent, Load1: result.Load.Load1, DiskPercent: diskPercent,
 	}, params, &result.Warnings)
+	// 告警工作流：仅在 stateDir 已设置时评估（零 ticker、零出站除非用户显式配置了通道）。
+	if c.stateDir != "" {
+		workflow := evaluateWorkflow(c.stateDir, RuleSample{
+			CPU: result.CPU.UsagePercent, Memory: result.Memory.UsedPercent,
+			Disk: diskPercent, Load1: result.Load.Load1,
+		})
+		result.Workflow = workflow
+		if workflow.Warning != "" {
+			addWarning(&result.Warnings, "%s", workflow.Warning)
+		}
+	}
 	return result, nil
 }
 

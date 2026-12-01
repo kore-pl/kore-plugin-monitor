@@ -77,6 +77,10 @@ func (c *Collector) recordHistory(sample HistorySample, params SystemParams, war
 func recordHistory(path string, sample HistorySample, params SystemParams, warnings *[]string) HistoryResult {
 	historyMu.Lock()
 	defer historyMu.Unlock()
+	// 留存设置是环形缓冲容量的单一真源：用户显式保存过 retention.json 后，
+	// 采样间隔/保留天数换算出的点数覆盖请求级 history_* 参数——否则「页面改了留存、
+	// 曲线还是旧容量」就是假生效。未配置过时仍按请求参数（config.json > 环境 > 默认）。
+	params.HistoryPoints, params.HistoryIntervalS = effectiveHistoryBudget(path, params)
 	file, loadWarning := loadHistoryFile(path)
 	if loadWarning != "" {
 		addWarning(warnings, "%s", loadWarning)
@@ -106,6 +110,25 @@ func recordHistory(path string, sample HistorySample, params SystemParams, warni
 		}
 	}
 	return historyResult(file, appended)
+}
+
+// effectiveHistoryBudget 把留存设置换算成实际的点数与间隔；未配置留存时原样返回入参。
+func effectiveHistoryBudget(historyPath string, params SystemParams) (int, int) {
+	points, interval := params.HistoryPoints, params.HistoryIntervalS
+	if historyPath == "" {
+		return points, interval
+	}
+	settings, warning := loadRetention(filepath.Dir(historyPath))
+	if warning != "" || settings.Source != "file" {
+		return points, interval
+	}
+	if settings.EffectivePoints > 0 {
+		points = settings.EffectivePoints
+	}
+	if settings.SampleIntervalS > 0 {
+		interval = settings.SampleIntervalS
+	}
+	return points, interval
 }
 
 // appendHistorySample 追加一个点；容量满后丢弃最旧的点（环形覆盖语义）。

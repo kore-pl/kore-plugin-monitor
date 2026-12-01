@@ -32,6 +32,16 @@ kore 的系统监控插件：**真实读取 Linux `/proc` 与 `/sys`**，按需�
 | `monitor.processes` | `{"limit":20,"sort":"cpu"}`；`limit` ∈ [1,500]，`sort` ∈ `cpu`/`mem` | `schema/sampled_at/sample_interval_ms/sort/limit/count/total` + `items[]`：`{pid, comm, name, state, cpu_percent, mem_rss_bytes, mem_rss_human, mem_percent, threads}` + `warnings[]` |
 | `monitor.disks` | `{"path":"/var"}`（可选，绝对路径） | `items[]`：挂载点容量 + `inodes_total/used/free/used_percent` + `/proc/diskstats` 的 `read_bytes/write_bytes/reads/writes`；`path` 为空返回全部真实块设备挂载点，否则返回最长前缀匹配的单个挂载点 |
 | `monitor.temperature` | 无 | `available` + `zones[]`：`{zone, temp_c, type}`（`/sys/class/thermal/thermal_zone*`） |
+| `monitor.notifyChannelList` | 无 | `channels[]`（`masked_url` / `has_credential` 脱敏）+ `kinds[]`（各类型必填字段与中文说明） |
+| `monitor.notifyChannelSet` | `{"kind":"webhook\|email\|wecom\|dingtalk\|feishu","name":"…","url":"…","host":"…","port":465,"from":"…","to":["…"],"secret":"…","enabled":true}`；`id` 可选（给了即更新） | `saved` / `created` / `channel`（脱敏）/ `warnings[]` |
+| `monitor.notifyTest` | `{"id":"ch-…"}` | `delivery`：`sent` / `skipped` / `attempts` / `reason`（失败给可读原因；邮件显式 skip） |
+| `monitor.alertRuleList` | 无 | `rules[]`：`{id,name,metric,operator,threshold,duration_s,silence_s,enabled,notify_channels,…}` |
+| `monitor.alertRuleSet` | `{"id":"…","metric":"cpu\|mem\|disk\|load","operator":">=","threshold":90,"duration_s":60,"silence_s":300,"enabled":true,"notify_channels":["ch-…"]}` | `saved` / `created` / `rule` / `warnings[]` |
+| `monitor.alertRuleDelete` | `{"id":"rule-…"}` | `deleted` / `id` |
+| `monitor.alertEventList` | `{"limit":50,"status":"firing\|acked\|resolved\|failed","rule_id":"…"}`（均可选） | `events[]`：`{id,rule_name,metric,value,threshold,operator,level,status,at,acked_at,silence_s,reason}` + `total` |
+| `monitor.alertAck` | `{"event_id":"ev-…","silence_s":300}` | `acked` / `status` |
+| `monitor.retentionGet` | 无 | `settings`（采样间隔/保留天数/点数）+ `estimate`（`samples_per_day`/`estimated_human`/`truncated`/`advice`）+ `usage`（真实占用） |
+| `monitor.retentionSet` | `{"sample_interval_s":60,"retention_days":1}` | 同 `retentionGet`，`warnings[]` 含截断建议 |
 
 ### 历史曲线（`system.history`）
 
@@ -44,6 +54,23 @@ kore 的系统监控插件：**真实读取 Linux `/proc` 与 `/sys`**，按需�
 
 ### 阈值告警（`system.alerts`）
 
+### 告警工作流（`monitor.alertRule*` / `alertEventList` / `alertAck` / `notify*` / `retention*`）
+
+- **规则**：指标 `cpu` / `mem` / `disk` / `load`，比较符 `>= > <= < ==`，阈值、`duration_s`（持续时长）、
+  `silence_s`（静默期）、`enabled`。评估在 `monitor.system` 采样点内完成，**插件内零定时器**（G-19）。
+- **去抖**：状态机 `pending → firing →（恢复）pending`。持续时长内只累计计时；进入 `firing` 后
+  即使每跳都命中也不重复触发，只有「先恢复、再重新满足持续时长」才会二次触发；`silence_s` 额外抑制。
+  状态随 `<KORE_STATE_DIR>/alerts/rules.json`（0600）落盘，主壳重启后接续。
+- **事件**：每次触发落一条事件（触发值/阈值/时间/状态），环形保留最近 200 条；
+  `alertAck` 把 `firing` 改成 `acked` 并同步规则状态。
+- **通知**：规则可绑定多条已启用通道；单次投递最多重试 3 次（5xx / 429 / 网络错误可重试，
+  4xx 与 IM 网关 `errcode≠0` 不重试），失败落一条 `status=failed` 事件并附可读原因。
+  **凭据只落 0600 文件，对外只回 `masked_url` 与 `has_credential`，不进日志。**
+- **邮件边界**：`notifyTest` 对邮件通道显式 `skipped=true`，不连真实 SMTP 服务器（避免向生产发信），
+  并在 `reason` 里给常见失败原因与处置。
+- **留存**：`retentionSet` 的采样间隔 × 保留天数换算成环形缓冲点数；超过 720 点上限时返回
+  `estimate.truncated=true` 与「把间隔改成 N 秒才能真留 N 天」的建议。保存后它成为历史容量的单一真源。
+
 - 阈值可配（0 表示关闭该指标，缺省 90/90/90）；`current ≥ threshold` 即标注告警：
   `{"metric":"cpu|memory|disk","current":93.2,"threshold":90,"level":"warning|critical","hint":"..."}`。
 - 超出阈值 ≥10 个百分点记 `critical`，否则 `warning`；`hint` 给出下一步可执行动作
@@ -55,9 +82,12 @@ kore 的系统监控插件：**真实读取 Linux `/proc` 与 `/sys`**，按需�
 - 进程 `cpu_percent` 按单核归一（多核满载可 >100），两次采样间退出的进程跳过并计入 warning；
   `name` 是 `comm` 的可读别名（二者相同），`mem_percent = VmRSS / MemTotal`。
 - 参数非法回 `E_INVALID`，未知方法回 `E_NOTFOUND`，执行面故障回 `E_UPSTREAM`，非 Linux 回 `E_UNSUPPORTED`。
-- `info.json` 为四个采集方法逐一声明 `method_capabilities`（`system:read`），并为
-  `monitor.config.get`（`system:read`）/ `monitor.config.set`（`system:admin`）声明配置契约方法；
-  插件级 `capabilities` 同时包含两者，内核按方法粒度鉴权与审计。
+- `info.json` 为采集方法逐一声明 `method_capabilities`（`system:read`）、为告警工作流的只读方法声明
+  `system:read`、为写方法（`notifyChannelSet` / `notifyTest` / `alertRuleSet` / `alertRuleDelete` /
+  `alertAck` / `retentionSet`）声明 `system:admin`，另含 `monitor.config.get`（`system:read`）/
+  `monitor.config.set`（`system:admin`）；`methods` 清单与「采集 + 工作流 + 配置契约」三组一一对齐
+  （`method_capabilities_test.go` 双向断言）。插件级 `capabilities` 同时包含 `system:read` 与
+  `system:admin`，内核按方法粒度鉴权与审计。
 - **配置契约**（PLUGIN-CONFIG）：`monitor.config.get` 返回 `{schema,values,source}` 表单描述，
   `monitor.config.set` 校验后原子落盘 `<KORE_STATE_DIR>/config.json`（0600）并热生效；
   可配历史曲线点数/间隔、三类告警阈值、进程列表默认条数与排序、请求内采样间隔。
@@ -123,7 +153,7 @@ MIT © pengtang1024
 - **行为准则**：[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 - **兼容性**：`protocol: kore.plugin.v1` · `requires_kore: >=0.1.0 <0.2.0` · `lifecycle: lazy` · 深度等级 `production`。
 - **验证方式**：本地 `make check` 优先（GitHub CI 只手动触发，Gitea CI 按版本 tag 触发；发布前 `make dist` 连跑两次核对 sha 一致）。
-- **发布产物**：`make dist` → `dist/monitor-0.6.0.tar.gz` + `.sha256`（位级可复现，连跑两次 sha 相同）。
+- **发布产物**：`make dist` → `dist/monitor-0.7.0.tar.gz` + `.sha256`（位级可复现，连跑两次 sha 相同）。
 - **相关仓库**：[索引 kore-plugins](https://github.com/kore-pl/kore-plugins) · [协议文档](https://github.com/kore-pl/kore/blob/main/docs/PLUGIN-PROTOCOL.md) · [SDK 指南](https://github.com/kore-pl/kore/blob/main/docs/PLUGIN-SDK.md)
 
 <!-- oss:end -->

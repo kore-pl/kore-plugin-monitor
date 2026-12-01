@@ -6,18 +6,19 @@ package monitor
 // SystemResult 是 monitor.system 的一屏概览结果。
 // alerts 只在本返回体里标注（通知归主壳告警中心）；history 是可直接绘图的列式曲线。
 type SystemResult struct {
-	Schema    string        `json:"schema"`
-	Source    string        `json:"source"`
-	SampledAt string        `json:"sampled_at"`
-	CPU       CPUInfo       `json:"cpu"`
-	Memory    MemoryInfo    `json:"memory"`
-	Load      LoadInfo      `json:"load"`
-	Uptime    UptimeInfo    `json:"uptime"`
-	Disks     []DiskUsage   `json:"disks"`
-	Network   []NetStat     `json:"network"`
-	Alerts    []Alert       `json:"alerts"`
-	History   HistoryResult `json:"history"`
-	Warnings  []string      `json:"warnings"`
+	Schema    string         `json:"schema"`
+	Source    string         `json:"source"`
+	SampledAt string         `json:"sampled_at"`
+	CPU       CPUInfo        `json:"cpu"`
+	Memory    MemoryInfo     `json:"memory"`
+	Load      LoadInfo       `json:"load"`
+	Uptime    UptimeInfo     `json:"uptime"`
+	Disks     []DiskUsage    `json:"disks"`
+	Network   []NetStat      `json:"network"`
+	Alerts    []Alert        `json:"alerts"`
+	History   HistoryResult  `json:"history"`
+	Workflow  WorkflowResult `json:"workflow"`
+	Warnings  []string       `json:"warnings"`
 }
 
 // SampleResult 是 monitor.sample 的结果：薄包装复用 System 的单次采集（已含历史落点），

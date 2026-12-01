@@ -11,6 +11,14 @@ import (
 // Call 是方法级统一入口：校验平台与参数 → 调执行面 → 编码结构化结果。
 // 平台不支持回 E_UNSUPPORTED；执行面故障统一回 E_UPSTREAM。
 func Call(method string, raw json.RawMessage, exec Executor, ctx Context) (json.RawMessage, *pluginapi.Error) {
+	// 告警工作流方法（通道 / 规则 / 事件 / 留存）只读写插件状态目录下的 0600 JSON，
+	// 不依赖 /proc，因此在任何平台都要可用：先于平台判定分发。
+	if payload, perr, handled := CallWorkflow(method, raw); handled {
+		if perr != nil {
+			return nil, invalid(perr.Error())
+		}
+		return payload, nil
+	}
 	if !platformSupported {
 		return nil, &pluginapi.Error{Code: pluginapi.E_UNSUPPORTED, Message: errUnsupportedPlatform.Error() + "（可用平台：Linux / macOS / Windows）"}
 	}

@@ -16,6 +16,7 @@ type infoManifest struct {
 	Version            string            `json:"version"`
 	Capabilities       []string          `json:"capabilities"`
 	MethodCapabilities map[string]string `json:"method_capabilities"`
+	Methods            []string          `json:"methods"`
 }
 
 // implementedMethod 是采集器已实现的方法及其最小合法参数。
@@ -36,6 +37,26 @@ var implementedMethods = []implementedMethod{
 	{"monitor.processes", `{"limit":1}`, ""},
 	{"monitor.disks", `{}`, ""},
 	{"monitor.temperature", `{}`, ""},
+}
+
+// workflowMethods 是告警工作流方法（通道 / 规则 / 事件 / 留存）：它们不经过 Executor，
+// 由 internal/monitor.CallWorkflow 分发，只读写 <KORE_STATE_DIR>/alerts 下的 0600 JSON。
+// 每个方法配最小合法参数与期望的 method_capabilities 值（只读 read / 写入 admin）。
+var workflowMethods = []struct {
+	method     string
+	params     string
+	capability string
+}{
+	{"monitor.notifyChannelList", `{}`, "system:read"},
+	{"monitor.notifyChannelSet", `{"kind":"webhook","name":"通道","url":"https://example.com/hook"}`, "system:admin"},
+	{"monitor.notifyTest", `{"id":"ch-none"}`, "system:admin"},
+	{"monitor.alertRuleList", `{}`, "system:read"},
+	{"monitor.alertRuleSet", `{"metric":"cpu","operator":">=","threshold":90,"duration_s":60}`, "system:admin"},
+	{"monitor.alertRuleDelete", `{"id":"rule-none"}`, "system:admin"},
+	{"monitor.alertEventList", `{"limit":10}`, "system:read"},
+	{"monitor.alertAck", `{"event_id":"ev-none"}`, "system:admin"},
+	{"monitor.retentionGet", `{}`, "system:read"},
+	{"monitor.retentionSet", `{"sample_interval_s":60,"retention_days":1}`, "system:admin"},
 }
 
 // configMethods 是 dispatch 层配置契约方法的期望能力（PLUGIN-CONFIG §1 + PROTOCOL §3.1.2.1）。
@@ -121,6 +142,52 @@ func TestMethodCapabilitiesMatchCollector(t *testing.T) {
 			t.Fatalf("插件级 capabilities 未包含 %q（方法 %s 声明了它）", capability, method)
 		}
 	}
+	for _, item := range workflowMethods {
+		capability, ok := info.MethodCapabilities[item.method]
+		if !ok {
+			t.Fatalf("告警工作流实现了 %q，但 info.json 未声明方法级 capability", item.method)
+		}
+		if capability != item.capability {
+			t.Fatalf("%s 的 capability=%q，期望 %q", item.method, capability, item.capability)
+		}
+		if !contains(info.Capabilities, capability) {
+			t.Fatalf("插件级 capabilities 未包含 %q（方法 %s 声明了它）", capability, item.method)
+		}
+		dataDir := t.TempDir()
+		t.Setenv("KORE_STATE_DIR", dataDir)
+		if _, perr := monitor.Call(item.method, json.RawMessage(item.params), &recordingExecutor{}, monitor.Context{}); perr != nil {
+			// 未知目标（ch-none / rule-none / ev-none）允许返回可读的 E_INVALID，但不允许 E_NOTFOUND：
+			// E_NOTFOUND 意味着方法没接线，那才是真回归。
+			if perr.Code == pluginapi.E_NOTFOUND {
+				t.Fatalf("%s 未接线（E_NOTFOUND）", item.method)
+			}
+		}
+	}
+
+	// info.json 的 methods 清单必须与「采集方法 + 工作流方法 + 配置契约方法」一一对齐。
+	wantMethods := make(map[string]bool, len(implementedMethods)+len(workflowMethods)+len(configMethods))
+	for _, item := range implementedMethods {
+		wantMethods[item.method] = true
+	}
+	for _, item := range workflowMethods {
+		wantMethods[item.method] = true
+	}
+	for method := range configMethods {
+		wantMethods[method] = true
+	}
+	if len(info.Methods) != len(wantMethods) {
+		t.Fatalf("info.json methods 条数=%d，期望 %d（采集+工作流+配置契约）", len(info.Methods), len(wantMethods))
+	}
+	for _, method := range info.Methods {
+		if !wantMethods[method] {
+			t.Fatalf("info.json methods 含未实现方法 %q", method)
+		}
+		delete(wantMethods, method)
+	}
+	if len(wantMethods) != 0 {
+		t.Fatalf("info.json methods 漏声明: %v", wantMethods)
+	}
+
 	manifest := loadManifest(t)
 	if manifest.Version != info.Version {
 		t.Fatalf("manifest.json 版本 %q 与 info.json %q 不一致", manifest.Version, info.Version)
