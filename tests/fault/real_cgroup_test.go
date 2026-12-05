@@ -1,15 +1,22 @@
 //go:build linux
 
-// 真实 cgroup 内存超限用例：monitor 的生产执行面是 /proc 采集器（不读 cgroup 统计），
-// 因此 cgroup 故障落在「被监控进程被真实内核 OOM 收尸」这一可观察事实上：
-//  1. systemd 用户瞬时 scope 施加 MemoryMax=32M + MemorySwapMax=0 + OOMPolicy=continue；
-//  2. 替身在 scope 内起 python3 触碰 128 MiB → 内核 OOM killer 以 SIGKILL 终止它；
-//  3. 生产 monitor.processes 在替身存活时能采样到该 PID，scope 结束后该 PID 消失（无幽灵行）；
-//  4. 内核事实可查：memory.max=33554432、memory.swap.max=0、memory.events oom_kill≥1、
-//     hog 退出状态 137、瞬时 scope 无残留。
+// 真实 cgroup 内存软限用例（软限节流，不斩杀）：资源红线是目标，不是斩杀线。
 //
-// 环境不具备（systemd 用户会话 / cgroup v2 / python3）时 skip 并打印复现命令与原文——
-// skip 不是通过，真实注入由 `KORE_REAL_FAULT=1 go test -count=1 ./tests/fault/...` 单独验收。
+// 旧实现用 systemd 用户瞬时 scope（MemoryMax=32M + MemorySwapMax=0）制造真实
+// 内核 OOM（python 被 SIGKILL），与「被动被杀在任何情况下都不允许」冲突。
+//
+// 新实现只施加 memory.high 软限（公共基础设施见 cgroup_softlimit_test.go）：
+//  1. 在当前进程所属 cgroup 的可写祖先上直接建委派子树（不经 systemd 瞬时 scope），
+//     memory.max / memory.swap.max 显式钉在 max——内核没有可执行的斩杀线；
+//  2. 启动器脚本先把自己登记进子树，再把 memory.high 设为「当前用量 + 4 MiB」，
+//     然后 exec 真实 python3：分配并触碰约 8 MiB，落 ready 标记后 sleep；
+//  3. 生产 monitor.processes 在软限期间能采样到该 pid（本仓生产面是 /proc 采集器）；
+//     观测到 memory.events.high ≥ 1 后把软限放宽（仍无硬限），随后 SIGTERM 收尾；
+//  4. 断言 high ≥ 1、oom = oom_kill = 0、软限期间进程存活、结束后无残留 pid / 幽灵行。
+//
+// 环境不具备 cgroup v2 委派子树时 createFaultCgroup 显式 Skip，不伪造结果。
+// 真实注入仍由 KORE_REAL_FAULT=1 门控，单独验收命令：
+// `KORE_REAL_FAULT=1 go test -count=1 -run TestRealCgroup ./tests/fault/`
 package fault
 
 import (
@@ -19,190 +26,181 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
 
 const (
-	// realCgroupMemoryMax 是瞬时 scope 的内存上限（与任务口径一致）。
-	realCgroupMemoryMax = "32M"
-	// realCgroupMemoryBytes 是 32M 的字节数，用于核对 scope 内 memory.max 实际生效值。
-	realCgroupMemoryBytes = 32 << 20
-	// realCgroupHogBytes 是替身触碰的匿名内存：远大于 32M 限额，保证触发内核 OOM。
-	realCgroupHogBytes = 128 << 20
-	// realCgroupKilledStatus 是 shell 观察到的「子进程被 SIGKILL 终止」退出状态（128+9）。
-	realCgroupKilledStatus = 137
-	// realCgroupScopeBudget 是等待瞬时 scope 结束的上限。
-	realCgroupScopeBudget = 30 * time.Second
+	// realCgroupSoftHeadroom 是软限余量：python 解释器一启动就会越过它，必然触发
+	// 高水位节流，但 memory.high 不会杀进程。
+	realCgroupSoftHeadroom = 4 << 20
+	// realCgroupHogBytes 是替身触碰的匿名内存：确定性地把用量推过软限。
+	realCgroupHogBytes = 8 << 20
+	// realCgroupSettleSeconds 是触碰完成后替身的驻留时长（秒），给观测留窗口。
+	realCgroupSettleSeconds = 30
+	// realCgroupReadyBudget 是等待替身完成一次越过软限的分配并落 ready 标记的上限。
+	realCgroupReadyBudget = 30 * time.Second
+	// realCgroupHighBudget 是等待内核高水位事件的上限。
+	realCgroupHighBudget = 20 * time.Second
 )
 
-// realCgroupSupport 是 cgroup 用例依赖的用户态命令绝对路径。
-type realCgroupSupport struct {
-	systemdRun string
-}
-
-// realCgroupWrapperBody 是 scope 内的替身：先记录自身 cgroup 与限额（证明它在 scope 内），
-// 停留 3s 给生产采样留窗口，再起 python3 触碰 128 MiB 触发内核 OOM，最后把子进程退出
-// 状态与 memory.events 落盘，并以该状态退出——scope 回到调用方时必须是一次失败。
-const realCgroupWrapperBody = `#!/bin/sh
-evidence="$1"
-cgroup_path=$(sed -n 's/^0:://p' /proc/self/cgroup)
-{
-  echo "pid=$$"
-  echo "cgroup=$cgroup_path"
-  echo "memory.max=$(cat "/sys/fs/cgroup$cgroup_path/memory.max" 2>/dev/null)"
-  echo "memory.swap.max=$(cat "/sys/fs/cgroup$cgroup_path/memory.swap.max" 2>/dev/null)"
-} >> "$evidence"
-sleep 3
-python3 -c 'a = b"x" * (128 << 20)' &
-hog_pid=$!
-echo "hog_pid=$hog_pid" >> "$evidence"
-wait "$hog_pid"
-hog_status=$?
-{
-  echo "hog_status=$hog_status"
-  cat "/sys/fs/cgroup$cgroup_path/memory.events" 2>/dev/null
-} >> "$evidence"
-exit "$hog_status"
+// realCgroupHogProgram 是替身的 python 正文：分配 8 MiB 并逐页触碰（真正落页），
+// 落 ready 标记后驻留，等待测试观测软限事件与生产采样。
+const realCgroupHogProgram = `import sys, time
+buf = bytearray(%d)
+for offset in range(0, len(buf), 4096):
+    buf[offset] = 1
+with open(sys.argv[1], "a") as evidence:
+    evidence.write("ready=1\n")
+time.sleep(%d)
 `
 
-// requireRealCgroupSupport 做真实注入前的环境探测：门控、命令、用户会话变量、cgroup v2，
-// 并在一个一次性 scope 上核对 MemoryMax=32M 确实生效。任何一项不满足都 skip 并打印
-// 原因与复现命令，不把环境缺失伪装成通过。
-func requireRealCgroupSupport(t *testing.T) realCgroupSupport {
+// writeSoftLimitLauncher 写启动器：先把自身登记进委派子树、收紧 memory.high，
+// 再 exec 真实 python3。子进程从 exec 前就在软限内，测试无需改任何生产 argv。
+func writeSoftLimitLauncher(t *testing.T, dir, cgroupDir, python3, evidence string) string {
 	t.Helper()
-	requireRealFault(t)
-	support := realCgroupSupport{
-		systemdRun: requireRealBin(t, "systemd-run",
-			"复现命令 `systemd-run --user --scope -p MemoryMax=32M -p MemorySwapMax=0 -- python3 -c 'a=b\"x\"*(128<<20)'`"),
+	program := filepath.Join(dir, "hog.py")
+	if err := os.WriteFile(program, []byte(fmt.Sprintf(realCgroupHogProgram,
+		realCgroupHogBytes, realCgroupSettleSeconds)), 0o644); err != nil {
+		t.Fatalf("写入 python 替身 %s 失败：%v", program, err)
 	}
-	requireRealBin(t, "sh", "复现命令 `sh -c 'cat /sys/fs/cgroup$(sed -n \"s/^0:://p\" /proc/self/cgroup)/memory.max'`")
-	requireRealBin(t, "python3", "复现命令 `python3 -c 'a=b\"x\"*(128<<20)'`")
-
-	if strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")) == "" || strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS")) == "" {
-		skipRealFault(t, fmt.Sprintf(
-			"不可用环境：缺少 systemd 用户会话变量（XDG_RUNTIME_DIR=%q，DBUS_SESSION_BUS_ADDRESS=%q）；"+
-				"复现命令 `systemd-run --user --scope -p MemoryMax=32M -p MemorySwapMax=0 -- true`",
-			os.Getenv("XDG_RUNTIME_DIR"), os.Getenv("DBUS_SESSION_BUS_ADDRESS")))
-	}
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs("/sys/fs/cgroup", &stat); err != nil || stat.Type != 0x63677270 {
-		skipRealFault(t, fmt.Sprintf(
-			"不可用环境：/sys/fs/cgroup 不是 cgroup v2（err=%v，type=%#x）；本用例依赖 cgroup v2 的 memory.max 与 memory.events",
-			err, stat.Type))
-	}
-
-	// 预检：用户管理器可达，且 scope 上两个内存属性真的落进 cgroup。
-	probeUnit := newFaultScopeUnit("cgroup-probe")
-	registerFaultScopeCleanup(t, probeUnit)
-	probe := `cgroup_path=$(sed -n 's/^0:://p' /proc/self/cgroup); cat "/sys/fs/cgroup$cgroup_path/memory.max"`
-	out, err := exec.Command(support.systemdRun, "--user", "--quiet", "--collect", "--scope",
-		"--unit="+probeUnit, "-p", "MemoryMax="+realCgroupMemoryMax, "-p", "MemorySwapMax=0",
-		"-p", "OOMPolicy=continue", "--", "sh", "-c", probe).CombinedOutput()
-	if err != nil {
-		skipRealFault(t, fmt.Sprintf(
-			"不可用环境：systemd-run --user --scope 预检失败（退出 %v；原文：%s）；"+
-				"复现命令 `systemd-run --user --scope -p MemoryMax=32M -p MemorySwapMax=0 -- sh -c 'cat /sys/fs/cgroup$(sed -n \"s/^0:://p\" /proc/self/cgroup)/memory.max'`",
-			err, lastRealLine(string(out))))
-	}
-	if got := strings.TrimSpace(string(out)); got != strconv.Itoa(realCgroupMemoryBytes) {
-		skipRealFault(t, fmt.Sprintf(
-			"不可用环境：瞬时 scope 的 memory.max=%q，期望 %d（限额未生效）；原文：%s",
-			got, realCgroupMemoryBytes, lastRealLine(string(out))))
-	}
-	return support
+	body := fmt.Sprintf(`#!/bin/sh
+printf 'pid=%%s\n' "$$" >> %s
+printf '%%s\n' "$$" > %s
+if [ "$(cat %s)" = "max" ]; then
+  current=$(cat %s)
+  echo $((current + %d)) > %s
+fi
+exec %s %s %s
+`,
+		shellQuote(evidence),
+		shellQuote(filepath.Join(cgroupDir, "cgroup.procs")),
+		shellQuote(filepath.Join(cgroupDir, "memory.high")),
+		shellQuote(filepath.Join(cgroupDir, "memory.current")),
+		realCgroupSoftHeadroom,
+		shellQuote(filepath.Join(cgroupDir, "memory.high")),
+		shellQuote(python3),
+		shellQuote(program),
+		shellQuote(evidence),
+	)
+	return writeRealExecutable(t, filepath.Join(dir, "softlimit-launcher.sh"), body)
 }
 
-// TestRealCgroupOOMKilledProcessGone 真实 cgroup 内存超限：scope 内替身被内核 OOM 以
-// SIGKILL 终止，生产 monitor.processes 采样反映其消失；同时核对 memory.max / swap /
-// memory.events / 退出状态 / scope 无残留五条内核事实。
-func TestRealCgroupOOMKilledProcessGone(t *testing.T) {
-	support := requireRealCgroupSupport(t)
+// waitRealMarker 轮询证据文件直到出现 "<prefix><value>" 行，返回 value。
+// 与 waitRealField 的区别是预算可调：软限下的分配会被节流放慢，需要更宽的窗口。
+func waitRealMarker(t *testing.T, path, prefix string, budget time.Duration) string {
+	t.Helper()
+	deadline := time.Now().Add(budget)
+	for {
+		if data, err := os.ReadFile(path); err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(line, prefix) {
+					return strings.TrimPrefix(line, prefix)
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			data, _ := os.ReadFile(path)
+			t.Fatalf("等待真实标记 %q 超时（%s）：证据=%q", prefix, budget, string(data))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// shellQuote 把路径单引号转义，嵌入 sh 命令时保持字面量。
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
+// TestRealCgroupMemoryHighSoftLimit 真实 cgroup 内存软限：委派子树内先收紧
+// memory.high，替身越过软限但全程存活；生产 monitor.processes 如实采样其存在与消失。
+func TestRealCgroupMemoryHighSoftLimit(t *testing.T) {
+	requireRealFault(t)
+	python3 := requireRealBin(t, "python3", "复现命令 `python3 -c 'b=bytearray(8<<20)'`")
+	sh := requireRealBin(t, "sh", "复现命令 `sh -c 'echo $$ > <cgroupDir>/cgroup.procs'`")
+	cgroupDir := createFaultCgroup(t, "monitor")
 
 	dir := t.TempDir()
 	evidence := filepath.Join(dir, "evidence.txt")
-	wrapper := writeRealExecutable(t, filepath.Join(dir, "cgroup-wrapper.sh"), realCgroupWrapperBody)
-	unit := newFaultScopeUnit("cgroup-oom")
-	registerFaultScopeCleanup(t, unit)
+	launcher := writeSoftLimitLauncher(t, dir, cgroupDir, python3, evidence)
 
-	cmd := exec.Command(support.systemdRun, "--user", "--quiet", "--collect", "--scope",
-		"--unit="+unit, "-p", "MemoryMax="+realCgroupMemoryMax, "-p", "MemorySwapMax=0",
-		"-p", "OOMPolicy=continue", "--", wrapper, evidence)
-	var scopeOutput strings.Builder
-	cmd.Stdout = &scopeOutput
-	cmd.Stderr = &scopeOutput
+	var output strings.Builder
+	cmd := exec.Command(sh, launcher)
+	cmd.Stdout = &output
+	cmd.Stderr = &output
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("启动真实 cgroup scope 失败：%v", err)
+		t.Fatalf("启动真实软限替身失败：%v", err)
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
 
-	// 证据 1：替身在 scope 内存活时，生产 monitor.processes 必须采样到该 PID。
-	pidText := waitRealField(t, evidence, "pid=")
+	// 替身已在 exec 前登记进子树；exec 后 python3 继承同一 PID 与 cgroup。
+	pidText := waitRealMarker(t, evidence, "pid=", realWaitTimeout)
 	pid, err := strconv.Atoi(pidText)
 	if err != nil || pid <= 0 {
-		t.Fatalf("scope 替身 PID 非法：%q（%v）", pidText, err)
+		t.Fatalf("软限替身 PID 非法：%q（%v）；输出=%s", pidText, err, output.String())
 	}
+	// ready 说明替身在软限内完成了一次越过 high 的分配且仍存活。
+	waitRealMarker(t, evidence, "ready=", realCgroupReadyBudget)
+
+	appliedHigh := strings.TrimSpace(readCgroupFile(t, filepath.Join(cgroupDir, "memory.high")))
+	if appliedHigh == "max" {
+		t.Fatalf("启动器未收紧 memory.high（仍为 max）：软限未施加；输出=%s", output.String())
+	}
+
+	// 生产面观测：替身存活时 monitor.processes 必须采样到该 PID。
 	aliveItems := realProcesses(t, "mem", 500)
 	if _, ok := findRealPID(aliveItems.Items, pid); !ok {
-		t.Fatalf("scope 替身 pid=%d 存活，但生产 monitor.processes（limit=500, sort=mem, total=%d）未返回该 PID",
-			pid, aliveItems.Total)
+		t.Fatalf("软限替身 pid=%d 存活，但生产 monitor.processes（limit=500, sort=mem, total=%d）未返回该 PID；输出=%s",
+			pid, aliveItems.Total, output.String())
 	}
 
-	// 等待 scope 结束：替身退出码必须是 137（128+SIGKILL）。
-	var waitErr error
-	select {
-	case waitErr = <-done:
-	case <-time.After(realCgroupScopeBudget):
-		t.Fatalf("真实 cgroup scope 在 %s 内未结束（挂住）：%s", realCgroupScopeBudget, scopeOutput.String())
-	}
-	exitErr, ok := waitErr.(*exec.ExitError)
-	if !ok || exitErr.ExitCode() != realCgroupKilledStatus {
-		t.Fatalf("真实 scope 退出状态 = %v（期望 exit %d）：%s", waitErr, realCgroupKilledStatus, scopeOutput.String())
+	// 内核事实：软限真的触发（节流 / 回收），期间进程必须存活。
+	events := waitCgroupHigh(t, cgroupDir, 1, realCgroupHighBudget)
+	requireProcessAlive(t, pid, output.String())
+	if events.OOM != 0 || events.OOMKill != 0 {
+		t.Fatalf("软限期间出现 OOM 事件（违反资源红线）：oom=%d oom_kill=%d\n%s",
+			events.OOM, events.OOMKill, events.raw)
 	}
 
-	// 证据 2：内核事实（全部来自 /sys/fs/cgroup 与 shell 的 wait 状态，不是测试构造）。
-	fields := readRealEvidence(t, evidence)
-	if got := fields["memory.max"]; got != strconv.Itoa(realCgroupMemoryBytes) {
-		t.Fatalf("scope 内 memory.max = %q，期望 %d（限额未生效）", got, realCgroupMemoryBytes)
-	}
-	if got := fields["memory.swap.max"]; got != "0" {
-		t.Fatalf("scope 内 memory.swap.max = %q，期望 0（swap 未关闭）", got)
-	}
-	if got := fields["hog_status"]; got != strconv.Itoa(realCgroupKilledStatus) {
-		t.Fatalf("内存 hog 退出状态 = %q，期望 %d（未被 SIGKILL）", got, realCgroupKilledStatus)
-	}
-	oomKill, err := strconv.Atoi(fields["oom_kill"])
-	if err != nil || oomKill < 1 {
-		t.Fatalf("memory.events oom_kill = %q（期望 ≥1；证据：%v）", fields["oom_kill"], fields)
-	}
-	hogPID, err := strconv.Atoi(fields["hog_pid"])
-	if err != nil || hogPID <= 0 {
-		t.Fatalf("内存 hog PID 非法：%q（%v）", fields["hog_pid"], err)
-	}
+	// 撤销软限（置 max，仍无硬限），再可控收尾替身。
+	relaxMemoryHighToMax(t, cgroupDir)
+	stopPluginGracefully(t, cmd)
 
-	// 证据 3：scope 结束后生产采样不得返回幽灵行；两个进程都已被回收。
+	// 收尾证据：子树无残留进程、PID 已回收、生产采样无幽灵行。
+	if pids := cgroupPids(cgroupDir); len(pids) != 0 {
+		t.Fatalf("软限替身结束后子树仍有残留进程：%v", pids)
+	}
+	requireRealPIDReaped(t, pid, "软限替身")
 	afterItems := realProcesses(t, "mem", 500)
-	for _, vanished := range []struct {
-		label string
-		pid   int
-	}{{"scope 替身", pid}, {"内存 hog", hogPID}} {
-		if ghost, ok := findRealPID(afterItems.Items, vanished.pid); ok {
-			t.Fatalf("cgroup OOM 后 monitor.processes 仍返回幽灵行（%s）：%+v", vanished.label, ghost)
-		}
-		requireRealPIDReaped(t, vanished.pid, vanished.label)
+	if ghost, ok := findRealPID(afterItems.Items, pid); ok {
+		t.Fatalf("软限替身结束后 monitor.processes 仍返回幽灵行：%+v", ghost)
 	}
 
-	// 证据 4：瞬时 scope 的 cgroup 目录被 systemd 卸载，无残留。
-	cgroupPath := strings.TrimPrefix(strings.TrimSpace(fields["cgroup"]), "/")
-	if cgroupPath == "" {
-		t.Fatalf("scope 未记录 cgroup 路径：%v", fields)
+	final := readCgroupEvents(t, cgroupDir)
+	if final.OOM != 0 || final.OOMKill != 0 {
+		t.Fatalf("软限用例收尾时出现 OOM 事件：oom=%d oom_kill=%d\n%s",
+			final.OOM, final.OOMKill, final.raw)
 	}
-	waitRealPathGone(t, filepath.Join("/sys/fs/cgroup", cgroupPath))
+	t.Logf("软限事实：memory.max=%s memory.swap.max=%s memory.high(施加)=%s；"+
+		"memory.events high=%d（节流次数）oom=%d oom_kill=%d；替身 pid=%d 全程存活，"+
+		"结束后子树无残留、kill(pid,0)=ESRCH、monitor.processes 不再返回（无幽灵行）",
+		strings.TrimSpace(readCgroupFile(t, filepath.Join(cgroupDir, "memory.max"))),
+		strings.TrimSpace(readCgroupFile(t, filepath.Join(cgroupDir, "memory.swap.max"))),
+		appliedHigh, final.High, final.OOM, final.OOMKill, pid)
+}
 
-	t.Logf("真实 cgroup OOM 证据：scope=%s memory.max=%s memory.swap.max=0；"+
-		"hog pid=%d 被 SIGKILL（退出状态 %d，memory.events oom_kill=%d）；"+
-		"monitor.processes 采样前含替身 pid=%d、scope 结束后替身与 hog 均不再返回且 kill(pid,0)=ESRCH；scope 无残留",
-		unit, fields["memory.max"], hogPID, realCgroupKilledStatus, oomKill, pid)
+// readCgroupFile 读取 cgroup 控制文件原文（仅用于断言/日志）。
+func readCgroupFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取 %s 失败：%v", path, err)
+	}
+	return string(data)
 }
