@@ -1,7 +1,7 @@
 {
   "id": "monitor",
   "name": "系统监控插件",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "protocol": "kore.plugin.v1",
   "lifecycle": "lazy",
   "depth_level": "production",
@@ -30,7 +30,7 @@
     "monitor.config.set": "system:admin"
   },
   "triggers": [],
-  "requires_kore": ">=0.1.0 <0.2.0",
+  "requires_kore": ">=0.1.0 <0.3.0",
   "resources": {
     "memory_mb": 6,
     "cpu_quota": "20%",
@@ -42,7 +42,7 @@
     "ops",
     "sec"
   ],
-  "size_bytes": 2860912,
+  "size_bytes": 2860907,
   "methods": [
     "monitor.system",
     "monitor.sample",
